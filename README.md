@@ -243,6 +243,8 @@ This tool is provided as is, on a best effort basis. There is no
 guaranteed support or response time.
 
 - Questions and general help:
+  [Zen Cart forum support thread](https://www.zen-cart.com/threads/207546).
+- Bug reports:
   [GitHub issues](https://github.com/CcMarc/UpgradeAssistant/issues).
 
 ## Disclaimer
