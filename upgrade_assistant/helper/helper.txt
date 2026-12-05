@@ -1,0 +1,294 @@
+<?php
+/**
+ * Upgrade Assistant for Zen Cart: temporary helper
+ *
+ * Placed in a store by the Upgrade Assistant for a few minutes. It packs the store's code files and
+ * reads the database layout, then deletes itself. It refuses to run without its key or after 30 minutes.
+ * Written for PHP 5.3 to 8.x.
+ *
+ * @author      Marcopolo
+ * @copyright   2026
+ * @license     GNU General Public License (GPL) - https://www.zen-cart.com/license/2_0.txt
+ * @version     1.0.0
+ * @github      https://github.com/CcMarc/UpgradeAssistant
+ */
+error_reporting(0);
+if (PHP_SAPI === 'cli' && isset($argv) && is_array($argv)) {
+    foreach (array_slice($argv, 1) as $arg) {
+        $pair = explode('=', $arg, 2);
+        if (count($pair) === 2) {
+            $_GET[$pair[0]] = $pair[1];
+        }
+    }
+}
+@ini_set('display_errors', '0');
+header('X-Robots-Tag: noindex, nofollow');
+header('Cache-Control: no-store');
+
+define('UAH_KEY', '{{KEY}}');
+define('UAH_UNTIL', {{UNTIL}});
+define('UAH_ROOT', dirname(__FILE__));
+
+if (time() > UAH_UNTIL) {
+    @unlink(__FILE__);
+    header('HTTP/1.0 404 Not Found');
+    exit;
+}
+$given = isset($_GET['k']) ? (string)$_GET['k'] : '';
+$same = strlen($given) === strlen(UAH_KEY);
+for ($i = 0, $n = strlen(UAH_KEY); $i < $n; $i++) {
+    $same = $same & (isset($given[$i]) && $given[$i] === UAH_KEY[$i]);
+}
+if (!$same) {
+    header('HTTP/1.0 404 Not Found');
+    exit;
+}
+
+function uah_json($data)
+{
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($data);
+    exit;
+}
+
+function uah_define($php, $name)
+{
+    if (preg_match('~define\(\s*([\'"])' . preg_quote($name, '~') . '\1\s*,\s*([\'"])([^\'"]*)\2\s*\)~', $php, $m)) {
+        return $m[3];
+    }
+    return null;
+}
+
+function uah_skip_dir($rel, $name)
+{
+    $lower = strtolower($name);
+    $anywhere = array('.git', '.svn', '.hg', 'node_modules', 'bmz_cache', '.trash', 'awstats');
+    $atRoot = array('images', 'cache', 'logs', 'pub', 'media', 'download', 'backups', 'backup', 'zc_install', 'docs', 'tmp', 'temp', 'sessions', 'cgi-bin', '.well-known', 'error_logs', 'stats');
+    if (in_array($lower, $anywhere)) {
+        return true;
+    }
+    return $rel === '' && in_array($lower, $atRoot);
+}
+
+function uah_skip_file($name, $size)
+{
+    if ($size > 4194304 || preg_match('~(^|/)configure\.php~i', $name)) {
+        return true;
+    }
+    return (bool)preg_match('~\.(jpe?g|png|gif|webp|avif|bmp|ico|tiff?|svg|psd|mp3|mp4|mov|avi|wmv|webm|pdf|swf|flv|zip|gz|tgz|tar|rar|7z|bz2|sql|log|woff2?|ttf|eot|otf)$~i', $name)
+        || in_array($name, array('error_log', 'php_errorlog', '.DS_Store', 'Thumbs.db', '.htpasswd'));
+}
+
+function uah_walk($callback)
+{
+    $stack = array('');
+    $count = 0;
+    while (count($stack) > 0 && $count < 200000) {
+        $rel = array_pop($stack);
+        $dir = UAH_ROOT . ($rel === '' ? '' : '/' . $rel);
+        $names = @scandir($dir);
+        if (!is_array($names)) {
+            continue;
+        }
+        foreach ($names as $name) {
+            if ($name === '.' || $name === '..') {
+                continue;
+            }
+            $path = $dir . '/' . $name;
+            $relPath = ($rel === '' ? '' : $rel . '/') . $name;
+            if (is_link($path)) {
+                continue;
+            }
+            if (is_dir($path)) {
+                if (!uah_skip_dir($rel, $name)) {
+                    $stack[] = $relPath;
+                }
+                continue;
+            }
+            if ($path === __FILE__ || !is_file($path) || !is_readable($path)) {
+                continue;
+            }
+            $size = @filesize($path);
+            if (uah_skip_file($relPath, (int)$size)) {
+                continue;
+            }
+            call_user_func($callback, $path, $relPath);
+            $count++;
+        }
+    }
+    return $count;
+}
+
+$do = isset($_GET['do']) ? (string)$_GET['do'] : '';
+@set_time_limit(0);
+
+if ($do === 'info') {
+    uah_json(array(
+        'ok' => true,
+        'php' => PHP_VERSION,
+        'zip' => class_exists('ZipArchive'),
+        'tar' => class_exists('PharData'),
+        'mysqli' => function_exists('mysqli_connect'),
+        'mysql' => function_exists('mysql_connect'),
+    ));
+}
+
+if ($do === 'pack') {
+    $tmpDir = is_writable(sys_get_temp_dir()) ? sys_get_temp_dir() : UAH_ROOT . '/cache';
+    $base = rtrim($tmpDir, '/\\') . '/uah_' . md5(UAH_KEY . microtime());
+    if (class_exists('ZipArchive')) {
+        $file = $base . '.zip';
+        $GLOBALS['uah_zip'] = new ZipArchive();
+        if ($GLOBALS['uah_zip']->open($file, ZipArchive::CREATE) !== true) {
+            uah_json(array('ok' => false, 'error' => 'zip_open'));
+        }
+        uah_walk('uah_add_zip');
+        $GLOBALS['uah_zip']->close();
+        $format = 'zip';
+    } elseif (class_exists('PharData')) {
+        $file = $base . '.tar';
+        try {
+            $GLOBALS['uah_tar'] = new PharData($file);
+            uah_walk('uah_add_tar');
+        } catch (Exception $e) {
+            uah_json(array('ok' => false, 'error' => 'tar'));
+        }
+        $format = 'tar';
+    } else {
+        uah_json(array('ok' => false, 'error' => 'no_archive'));
+    }
+    if (!is_file($file)) {
+        uah_json(array('ok' => false, 'error' => 'pack_failed'));
+    }
+    header('Content-Type: application/octet-stream');
+    header('X-UA-Format: ' . $format);
+    header('Content-Length: ' . filesize($file));
+    readfile($file);
+    @unlink($file);
+    exit;
+}
+
+function uah_add_zip($path, $rel)
+{
+    $GLOBALS['uah_zip']->addFile($path, $rel);
+}
+
+function uah_add_tar($path, $rel)
+{
+    $GLOBALS['uah_tar']->addFile($path, $rel);
+}
+
+if ($do === 'schema') {
+    $cfg = @file_get_contents(UAH_ROOT . '/includes/configure.php');
+    if (!is_string($cfg)) {
+        uah_json(array('ok' => false, 'error' => 'no_configure'));
+    }
+    $host = uah_define($cfg, 'DB_SERVER');
+    $user = uah_define($cfg, 'DB_SERVER_USERNAME');
+    $pass = uah_define($cfg, 'DB_SERVER_PASSWORD');
+    $name = uah_define($cfg, 'DB_DATABASE');
+    $prefix = (string)uah_define($cfg, 'DB_PREFIX');
+    unset($cfg);
+    if ($host === null || $user === null || $name === null) {
+        uah_json(array('ok' => false, 'error' => 'no_settings'));
+    }
+    $q = null;
+    if (function_exists('mysqli_connect')) {
+        if (function_exists('mysqli_report')) {
+            mysqli_report(MYSQLI_REPORT_OFF);
+        }
+        try {
+            $link = @mysqli_connect($host, $user, (string)$pass, $name);
+        } catch (Exception $e) {
+            $link = false;
+        }
+        if ($link) {
+            $q = 'mysqli';
+        }
+    }
+    if ($q === null && function_exists('mysql_connect')) {
+        $link = @mysql_connect($host, $user, (string)$pass);
+        if ($link && @mysql_select_db($name, $link)) {
+            $q = 'mysql';
+        }
+    }
+    unset($pass);
+    if ($q === null) {
+        uah_json(array('ok' => false, 'error' => 'db_connect'));
+    }
+    $rows = uah_query($q, $link, 'SHOW TABLE STATUS');
+    $tables = array();
+    $charsets = array();
+    $counts = array();
+    foreach ($rows as $row) {
+        $table = $row['Name'];
+        $bare = ($prefix !== '' && strpos($table, $prefix) === 0) ? substr($table, strlen($prefix)) : $table;
+        $counts[$bare] = isset($row['Rows']) ? (int)$row['Rows'] : 0;
+        $cols = array();
+        foreach (uah_query($q, $link, 'SHOW COLUMNS FROM `' . str_replace('`', '', $table) . '`') as $col) {
+            $cols[] = $col['Field'];
+        }
+        $tables[$bare] = $cols;
+        $parts = explode('_', (string)$row['Collation']);
+        $cs = strtolower($parts[0]);
+        if ($cs !== '') {
+            $charsets[$cs] = isset($charsets[$cs]) ? $charsets[$cs] + 1 : 1;
+        }
+    }
+    $keep = array(
+        'configuration' => array('configuration_key', 'configuration_group_id', 'configuration_title'),
+        'configuration_group' => array('configuration_group_id', 'configuration_group_title'),
+        'admin_pages' => array('page_key', 'language_key', 'main_page', 'menu_key'),
+        'product_type_layout' => array('configuration_key', 'product_type_id'),
+    );
+    $out = array();
+    foreach ($keep as $table => $cols) {
+        if (!isset($tables[$table])) {
+            continue;
+        }
+        $have = array_values(array_intersect($cols, $tables[$table]));
+        if (count($have) === 0) {
+            continue;
+        }
+        foreach (uah_query($q, $link, 'SELECT `' . implode('`, `', $have) . '` FROM `' . str_replace('`', '', $prefix . $table) . '`') as $row) {
+            $item = array();
+            foreach ($cols as $c) {
+                $item[$c] = isset($row[$c]) ? (string)$row[$c] : null;
+            }
+            $out[$table][] = $item;
+        }
+    }
+    $status = array();
+    if (isset($tables['configuration'])) {
+        foreach (uah_query($q, $link, "SELECT `configuration_key`, `configuration_value` FROM `" . str_replace('`', '', $prefix . 'configuration') . "` WHERE `configuration_key` LIKE '%\\_STATUS' OR `configuration_key` LIKE '%\\_INSTALLED'") as $row) {
+            if (preg_match('/(_STATUS|_INSTALLED)$/', (string)$row['configuration_key'])) {
+                $status[(string)$row['configuration_key']] = substr((string)$row['configuration_value'], 0, 400);
+            }
+        }
+    }
+    uah_json(array('ok' => true, 'schema' => array('tables' => $tables, 'rows' => $out, 'prefix' => $prefix, 'charsets' => $charsets, 'counts' => $counts, 'status' => $status)));
+}
+
+function uah_query($q, $link, $sql)
+{
+    $out = array();
+    if ($q === 'mysqli') {
+        $res = @mysqli_query($link, $sql);
+        while ($res && ($row = mysqli_fetch_assoc($res))) {
+            $out[] = $row;
+        }
+    } else {
+        $res = @mysql_query($sql, $link);
+        while ($res && ($row = mysql_fetch_assoc($res))) {
+            $out[] = $row;
+        }
+    }
+    return $out;
+}
+
+if ($do === 'bye') {
+    $gone = @unlink(__FILE__);
+    uah_json(array('ok' => $gone));
+}
+
+header('HTTP/1.0 404 Not Found');

@@ -1,0 +1,6 @@
+fixtures/
+*.zip
+/upgrade_assistant/data_*/
+/upgrade_assistant/data/
+/dev/
+/docs/
